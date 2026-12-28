@@ -39,3 +39,12 @@ executable, for example `sudo ./hedioum-tunnel-new update --file ./hedioum-tunne
 This installs the matching systemd unit before restarting the service. A reverse
 pairing credential permits traffic through the foreign and does not authorize
 server administration.
+
+## Hub behind an existing TCP front proxy
+
+Use `--listen 127.0.0.1:18443 --proxy-protocol --advertise HUB_ADDRESS:443`
+with `reverse-iran`. Configure the local proxy to forward the public TCP
+connection to that backend and send a PROXY protocol header. The listener
+requires loopback when PROXY protocol is enabled and applies `--allow` to
+the client IP carried by the proxy. Preserve the original TLS stream through
+the proxy. The advertised port is what the foreign dials.

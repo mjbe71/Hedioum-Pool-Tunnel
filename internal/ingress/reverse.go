@@ -12,6 +12,7 @@ import (
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/mimic"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/netx"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/pool"
+	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/proxyproto"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/reverse"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/securestream"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/tlscert"
@@ -56,12 +57,29 @@ func bindReverse(node config.ForeignNode, manager *pool.HubManager, certDir stri
 	return &reverseListener{Listener: ln, serve: func() {
 		netx.AcceptLoop(ln, "reverse", func(conn net.Conn) {
 			source, err := netip.ParseAddr(inbound.PeerIP(conn))
-			if err != nil || (!allowed.Contains(source) && !allowed.Contains(source.Unmap())) {
+			if err != nil || (settings.ProxyProtocol && !source.Unmap().IsLoopback()) {
 				conn.Close()
 				return
 			}
 			release := pre.Admit(netx.SourceKey(source.String()), conn)
-			go server.HandleConn(conn, conn, handler, "tls", release)
+			go func() {
+				peer := conn
+				if settings.ProxyProtocol {
+					peer, err = proxyproto.Accept(conn, inbound.ProxyHeaderTimeout)
+					if err != nil {
+						release()
+						conn.Close()
+						return
+					}
+					source, err = netip.ParseAddr(inbound.PeerIP(peer))
+				}
+				if err != nil || (!allowed.Contains(source) && !allowed.Contains(source.Unmap())) {
+					release()
+					conn.Close()
+					return
+				}
+				server.HandleConn(peer, conn, handler, "tls", release)
+			}()
 		})
 	}}, nil
 }

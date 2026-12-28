@@ -1,6 +1,7 @@
 package ingress
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -12,6 +13,67 @@ import (
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/pool"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/reverse"
 )
+
+func TestReverseProxyUsesAllowlistedClientAddress(t *testing.T) {
+	node := config.ForeignNode{
+		Alias: "reverse",
+		ReverseListener: &config.ReverseListener{
+			Bind: "127.0.0.1:0", Allow: "192.0.2.31/32",
+			Token: "local integration test secret for reverse only", ProxyProtocol: true,
+		},
+	}
+	manager := pool.NewHubManager()
+	t.Cleanup(manager.Close)
+	manager.RegisterNode(node, nil)
+	listener, err := bindReverse(node, manager, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go listener.serve()
+
+	dial := func(source string) net.Conn {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := fmt.Fprintf(c, "PROXY TCP4 %s 127.0.0.1 50000 443\r\n", source); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	rejected := dial("192.0.2.32")
+	if _, err := rejected.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("unexpected result for a disallowed client: %v", err)
+	}
+
+	allowed := dial("192.0.2.31")
+	client := &mimic.TLSClient{Token: node.ReverseListener.Token, ServerName: "localhost"}
+	secure, err := client.Dial(allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := yamux.DefaultConfig()
+	cfg.EnableKeepAlive = false
+	session, err := yamux.Server(secure, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { session.Close() })
+	deadline := time.AfterFunc(5*time.Second, func() { session.Close() })
+	defer deadline.Stop()
+	control, err := session.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marker [1]byte
+	if _, err := io.ReadFull(control, marker[:]); err != nil || marker[0] != reverse.Admitted {
+		t.Fatalf("allowlisted client did not get an admitted pipe: %v %v", marker, err)
+	}
+}
 
 func TestReverseListenerAdmissionAndStreams(t *testing.T) {
 	node := config.ForeignNode{

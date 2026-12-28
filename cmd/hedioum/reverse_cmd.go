@@ -18,6 +18,7 @@ func cmdReverseIran(args []string) {
 	alias := flags.String("alias", "", "Existing foreign node alias")
 	bind := flags.String("listen", "", "Opt in to a reverse listener on this IP:port")
 	allow := flags.String("allow", "", "Foreign source CIDR")
+	proxyProtocol := flags.Bool("proxy-protocol", false, "Require a PROXY header from a loopback front proxy")
 	advertise := flags.String("advertise", "", "Hub address the foreign can reach (host:port)")
 	pipes := flags.Int("pipes", 3, "Fixed number of reverse pipes (including two UDP pipes)")
 	off := flags.Bool("off", false, "Restore ordinary forward dialing")
@@ -59,7 +60,7 @@ func cmdReverseIran(args []string) {
 		if err := (&config.AppConfig{Role: "foreign", ReverseHub: &reverse}).ValidateReverse(); err != nil {
 			fail("%v", err)
 		}
-		node.ReverseListener = &config.ReverseListener{Bind: *bind, Allow: *allow, Token: token}
+		node.ReverseListener = &config.ReverseListener{Bind: *bind, Allow: *allow, Token: token, ProxyProtocol: *proxyProtocol}
 		if err := config.SaveConfig(cfg); err != nil {
 			fail("%v", err)
 		}

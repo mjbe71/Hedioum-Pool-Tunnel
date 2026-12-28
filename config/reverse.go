@@ -14,9 +14,10 @@ func validReverseToken(token string) bool {
 }
 
 type ReverseListener struct {
-	Bind  string `json:"bind"`
-	Allow string `json:"allow"`
-	Token string `json:"token"`
+	Bind          string `json:"bind"`
+	Allow         string `json:"allow"`
+	Token         string `json:"token"`
+	ProxyProtocol bool   `json:"proxy_protocol,omitempty"`
 }
 
 type ReverseHub struct {
@@ -62,6 +63,9 @@ func (cfg *AppConfig) ValidateReverse() error {
 		ip, err := netip.ParseAddr(host)
 		if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
 			return fmt.Errorf("reverse listener requires a specific bind IP")
+		}
+		if listener.ProxyProtocol && !ip.Unmap().IsLoopback() {
+			return fmt.Errorf("reverse listener with PROXY protocol must bind to loopback")
 		}
 		prefix, err := netip.ParsePrefix(listener.Allow)
 		if err != nil || prefix.Bits() == 0 {
