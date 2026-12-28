@@ -24,7 +24,35 @@ type ReverseHub struct {
 	Address     string `json:"address"`
 	Token       string `json:"token"`
 	Pipes       int    `json:"pipes"`
+	MaxPipes    int    `json:"max_pipes,omitempty"`
 	DialOutOnly bool   `json:"dial_out_only,omitempty"`
+}
+
+// EachReverseHub visits the original default hub and the explicitly named hubs.
+func (cfg *AppConfig) EachReverseHub(visit func(name string, hub ReverseHub) error) error {
+	if cfg.ReverseHub != nil {
+		if err := visit("default", *cfg.ReverseHub); err != nil {
+			return err
+		}
+	}
+	for name, hub := range cfg.ReverseHubs {
+		if name == "" || name == "default" {
+			return fmt.Errorf("invalid named reverse hub %q", name)
+		}
+		if err := visit(name, hub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (cfg *AppConfig) ReverseDialOutOnly() bool {
+	dialOnly := false
+	_ = cfg.EachReverseHub(func(_ string, hub ReverseHub) error {
+		dialOnly = dialOnly || hub.DialOutOnly
+		return nil
+	})
+	return dialOnly
 }
 
 func checkReverseAddress(address string) (string, error) {
@@ -38,13 +66,19 @@ func checkReverseAddress(address string) (string, error) {
 
 // ValidateReverse rejects an invalid opt-in configuration before a daemon opens sockets.
 func (cfg *AppConfig) ValidateReverse() error {
-	if hub := cfg.ReverseHub; hub != nil {
-		if cfg.Role != "foreign" || !validReverseToken(hub.Token) || hub.Token == cfg.AuthToken || hub.Pipes < 3 || hub.Pipes > 64 {
+	hubTokens := make(map[string]bool)
+	if err := cfg.EachReverseHub(func(name string, hub ReverseHub) error {
+		if cfg.Role != "foreign" || !validReverseToken(hub.Token) || hub.Token == cfg.AuthToken || hubTokens[hub.Token] || hub.Pipes < 3 || hub.Pipes > 64 {
 			return fmt.Errorf("reverse_hub requires the foreign role, a separate token and 3–64 pipes")
 		}
-		if _, err := checkReverseAddress(hub.Address); err != nil {
-			return err
+		hubTokens[hub.Token] = true
+		if hub.MaxPipes != 0 && (hub.MaxPipes < hub.Pipes || hub.MaxPipes > 64) {
+			return fmt.Errorf("reverse hub %q max_pipes must be between its baseline and 64", name)
 		}
+		_, err := checkReverseAddress(hub.Address)
+		return err
+	}); err != nil {
+		return err
 	}
 	binds := make(map[netip.AddrPort]*ReverseListener)
 	tokens := make(map[string]bool)

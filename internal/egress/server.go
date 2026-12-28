@@ -188,15 +188,20 @@ func StartForeignDaemon(cfg *config.AppConfig) error {
 	slog.Info("grace for hubs of v0.11 and older", "legacy_hubs", cfg.LegacyHubs, "active", compat.Grace())
 
 	// The mimic listeners and the plaintext HTTP decoy (internal/inbound).
-	if cfg.ReverseHub == nil || !cfg.ReverseHub.DialOutOnly {
+	if !cfg.ReverseDialOutOnly() {
 		if _, err := inboundFor(cfg, replayFilter, certMgr).Start(); err != nil {
 			return err
 		}
 	}
-	if cfg.ReverseHub != nil {
+	if cfg.ReverseHub != nil || len(cfg.ReverseHubs) > 0 {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		go runReverseHub(ctx, *cfg.ReverseHub)
+		if err := cfg.EachReverseHub(func(_ string, hub config.ReverseHub) error {
+			go runReverseHub(ctx, hub)
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 
 	sysutil.WaitForTerminationSignal() // block until terminated (see helper)

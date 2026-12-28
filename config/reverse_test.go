@@ -32,3 +32,20 @@ func TestReverseValidationOnLoad(t *testing.T) {
 		}
 	}
 }
+
+func TestReverseNamedHubsHaveSeparateCredentials(t *testing.T) {
+	cfg := AppConfig{Role: "foreign", ReverseHub: &ReverseHub{
+		Address: "first.example:443", Token: strings.Repeat("ab", 32), Pipes: 3,
+	}, ReverseHubs: map[string]ReverseHub{
+		"second": {Address: "second.example:443", Token: strings.Repeat("cd", 32), Pipes: 3, MaxPipes: 5},
+	}}
+	if err := cfg.ValidateReverse(); err != nil {
+		t.Fatal(err)
+	}
+	second := cfg.ReverseHubs["second"]
+	second.Token = cfg.ReverseHub.Token
+	cfg.ReverseHubs["second"] = second
+	if err := cfg.ValidateReverse(); err == nil {
+		t.Fatal("two hubs can share the same reverse credential")
+	}
+}

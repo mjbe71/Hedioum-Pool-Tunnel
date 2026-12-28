@@ -57,3 +57,19 @@ The shared socket inherits the first node's PROXY protocol setting. Each
 foreign has a separate token and source CIDR, both checked for its own pool.
 To turn shared auth off, move the nodes to separate addresses or disable
 their reverse listeners before running `reverse-shared-auth --off`.
+
+## Multiple hubs and optional scaling
+
+On a foreign, `reverse-foreign --hub NAME < pairing.json` configures an
+independent hub. A hub previously configured without `--hub` remains the default.
+Use `reverse-foreign --hub NAME --off` to remove only that hub. The optional
+`--dial-out-only` setting disables the foreign's inbound listeners if any
+configured reverse hub requests it.
+
+The default pipe count is fixed. To enable scaling, generate the pairing file
+with `reverse-iran --pipes 3 --max-pipes 8` as part of the listener setup and
+import it on the corresponding foreign. The maximum includes the two UDP pipes
+and should fit the hub's TCP maximum plus those two pipes. The foreign expands
+under sustained stream load. After an idle period it lowers its target and
+lets existing pipes retire naturally. The change never closes a live pipe to
+reach the lower target.

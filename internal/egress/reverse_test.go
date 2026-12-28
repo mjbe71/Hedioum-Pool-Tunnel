@@ -175,3 +175,32 @@ func TestReverseRetirementRedialsWhileExistingStreamStaysOpen(t *testing.T) {
 		t.Fatalf("existing stream lost after replacement: %v", err)
 	}
 }
+
+func TestReverseScaleRespectsBoundsAndIdleGrace(t *testing.T) {
+	now := time.Now()
+	scale := reverseScale{target: 3}
+	scale.update(now, 3, 5, 3, 18)
+	if scale.target != 4 {
+		t.Fatalf("loaded pool target = %d, want 4", scale.target)
+	}
+	scale.update(now.Add(time.Second), 3, 5, 4, 24)
+	if scale.target != 4 {
+		t.Fatal("pool scaled up again before its cooldown")
+	}
+	scale.update(now.Add(10*time.Second), 3, 5, 4, 24)
+	scale.update(now.Add(20*time.Second), 3, 5, 5, 60)
+	if scale.target != 5 {
+		t.Fatal("scale-up did not stop at the maximum")
+	}
+	scale.update(now.Add(time.Minute), 3, 5, 5, 0)
+	scale.update(now.Add(3*time.Minute), 3, 5, 5, 0)
+	if scale.target != 5 {
+		t.Fatal("pool scaled down before the idle grace")
+	}
+	scale.update(now.Add(4*time.Minute), 3, 5, 5, 0)
+	scale.update(now.Add(7*time.Minute), 3, 5, 4, 0)
+	scale.update(now.Add(10*time.Minute), 3, 5, 3, 0)
+	if scale.target != 3 {
+		t.Fatal("idle scaling did not stop at the baseline")
+	}
+}

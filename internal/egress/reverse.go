@@ -17,18 +17,64 @@ import (
 
 const reverseStableAge = 10 * time.Second
 
+type reversePipeEnd struct {
+	session *yamux.Session
+	failed  bool
+}
+
+type reverseScale struct {
+	target    int
+	lastUp    time.Time
+	idleSince time.Time
+}
+
+func (s *reverseScale) update(now time.Time, minPipes, maxPipes, active, streams int) {
+	if streams == 0 {
+		if s.idleSince.IsZero() {
+			s.idleSince = now
+		}
+		if s.target > minPipes && now.Sub(s.idleSince) >= 3*time.Minute {
+			s.target--
+			s.idleSince = now
+		}
+		return
+	}
+	s.idleSince = time.Time{}
+	if active >= s.target && active < maxPipes && streams >= 6*active && now.Sub(s.lastUp) >= 10*time.Second {
+		s.target = active + 1
+		s.lastUp = now
+	}
+}
+
 func runReverseHub(ctx context.Context, settings config.ReverseHub) {
-	ended := make(chan bool, settings.Pipes)
-	active := 0
+	maxPipes := max(settings.Pipes, settings.MaxPipes)
+	ended := make(chan reversePipeEnd, maxPipes)
+	active := make(map[*yamux.Session]struct{}, maxPipes)
+	scale := reverseScale{target: settings.Pipes}
+	var rescale <-chan time.Time
+	if maxPipes > settings.Pipes {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		rescale = ticker.C
+	}
+	scaleAt := func(now time.Time) {
+		streams := 0
+		for session := range active {
+			streams += max(0, session.NumStreams()-1) // exclude the retirement-control stream
+		}
+		// Reducing the target only suppresses replacement. A live pipe drains on
+		// the hub's schedule, so a new stream cannot race with an idle close.
+		scale.update(now, settings.Pipes, maxPipes, len(active), streams)
+	}
 	backoff := time.Duration(0)
 	var retryAt time.Time
 	failedDial := func() {
 		backoff = reverseBackoff(backoff)
 		retryAt = time.Now().Add(backoff)
 	}
-	update := func(failed bool) {
-		active--
-		if failed {
+	update := func(end reversePipeEnd) {
+		delete(active, end.session)
+		if end.failed {
 			failedDial()
 		} else {
 			backoff = 0
@@ -36,18 +82,20 @@ func runReverseHub(ctx context.Context, settings config.ReverseHub) {
 		}
 	}
 	for ctx.Err() == nil {
-		if active == settings.Pipes {
+		if len(active) >= scale.target {
 			select {
-			case failed := <-ended:
-				update(failed)
+			case end := <-ended:
+				update(end)
+			case now := <-rescale:
+				scaleAt(now)
 			case <-ctx.Done():
 				return
 			}
 			continue
 		}
 		select {
-		case failed := <-ended:
-			update(failed)
+		case end := <-ended:
+			update(end)
 			continue
 		default:
 		}
@@ -57,9 +105,9 @@ func runReverseHub(ctx context.Context, settings config.ReverseHub) {
 			case <-ctx.Done():
 				timer.Stop()
 				return
-			case failed := <-ended:
+			case end := <-ended:
 				timer.Stop()
-				update(failed)
+				update(end)
 				continue
 			case <-timer.C:
 			}
@@ -72,7 +120,7 @@ func runReverseHub(ctx context.Context, settings config.ReverseHub) {
 			}
 			continue
 		}
-		active++
+		active[session] = struct{}{}
 		started := time.Now()
 		go func() {
 			stop := context.AfterFunc(ctx, func() { session.Close() })
@@ -86,7 +134,7 @@ func runReverseHub(ctx context.Context, settings config.ReverseHub) {
 				session.Close()
 			}
 			select {
-			case ended <- !retiring && time.Since(started) < reverseStableAge:
+			case ended <- reversePipeEnd{session, !retiring && time.Since(started) < reverseStableAge}:
 			case <-ctx.Done():
 			}
 		}()

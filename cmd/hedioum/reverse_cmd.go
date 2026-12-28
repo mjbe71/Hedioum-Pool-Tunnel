@@ -22,6 +22,7 @@ func cmdReverseIran(args []string) {
 	shareWith := flags.String("share-with", "", "Reuse the reverse socket of an existing node")
 	advertise := flags.String("advertise", "", "Hub address the foreign can reach (host:port)")
 	pipes := flags.Int("pipes", 3, "Fixed number of reverse pipes (including two UDP pipes)")
+	maxPipes := flags.Int("max-pipes", 0, "Allow the foreign to scale up to this many pipes")
 	off := flags.Bool("off", false, "Restore ordinary forward dialing")
 	flags.Parse(args)
 	cfg, err := config.LoadConfig()
@@ -72,7 +73,7 @@ func cmdReverseIran(args []string) {
 			}
 			token = hex.EncodeToString(secret[:])
 		}
-		reverse := config.ReverseHub{Address: *advertise, Token: token, Pipes: *pipes}
+		reverse := config.ReverseHub{Address: *advertise, Token: token, Pipes: *pipes, MaxPipes: *maxPipes}
 		if err := (&config.AppConfig{Role: "foreign", ReverseHub: &reverse}).ValidateReverse(); err != nil {
 			fail("%v", err)
 		}
@@ -115,6 +116,7 @@ func cmdReverseForeign(args []string) {
 	flags := flag.NewFlagSet("reverse-foreign", flag.ExitOnError)
 	off := flags.Bool("off", false, "Stop dialing the reverse hub")
 	dialOnly := flags.Bool("dial-out-only", false, "Skip foreign inbound listeners and HTTP decoy")
+	name := flags.String("hub", "default", "Name of the hub to configure or remove")
 	flags.Parse(args)
 	cfg, err := config.LoadConfig()
 	if err != nil {
@@ -124,7 +126,11 @@ func cmdReverseForeign(args []string) {
 		fail("reverse-foreign requires a foreign config")
 	}
 	if *off {
-		cfg.ReverseHub = nil
+		if *name == "default" {
+			cfg.ReverseHub = nil
+		} else {
+			delete(cfg.ReverseHubs, *name)
+		}
 	} else {
 		var hub config.ReverseHub
 		decoder := json.NewDecoder(io.LimitReader(os.Stdin, 4096))
@@ -136,7 +142,14 @@ func cmdReverseForeign(args []string) {
 			fail("unexpected data after reverse pairing object")
 		}
 		hub.DialOutOnly = *dialOnly
-		cfg.ReverseHub = &hub
+		if *name == "default" {
+			cfg.ReverseHub = &hub
+		} else {
+			if cfg.ReverseHubs == nil {
+				cfg.ReverseHubs = make(map[string]config.ReverseHub)
+			}
+			cfg.ReverseHubs[*name] = hub
+		}
 	}
 	if err := config.SaveConfig(cfg); err != nil {
 		fail("%v", err)
