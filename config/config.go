@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 )
 
 // AppConfig represents the root structure of the application configuration
 type AppConfig struct {
-	Role string `json:"role"` // "iran" or "foreign"
+	Role string `json:"role"` // "iran", "foreign" or "relay" (v0.14)
 
 	// Foreign Node specific properties
 	ForeignListenPort int    `json:"foreign_listen_port,omitempty"`
@@ -22,6 +24,19 @@ type AppConfig struct {
 	// optionally pins the source IP on multi-IP servers.
 	EgressIPMode string `json:"egress_ip_mode,omitempty"`
 	EgressBindIP string `json:"egress_bind_ip,omitempty"`
+	// EgressUpstream hands the foreign's outgoing traffic (TCP and UDP) to a SOCKS5
+	// proxy ("IP:port", e.g. the mixed/socks inbound of 3x-ui or xray on 127.0.0.1)
+	// instead of dialing the destination directly ("freedom"). Routing decisions (direct,
+	// WARP) then belong to that proxy. Empty = direct. It must be a loopback IP unless
+	// EgressUpstreamRemote is set.
+	EgressUpstream string `json:"egress_upstream,omitempty"`
+	// EgressUpstreamRemote allows an upstream that is not on this host. Off by default:
+	// the hop to the proxy is plain SOCKS5, unauthenticated and unencrypted.
+	EgressUpstreamRemote bool `json:"egress_upstream_allow_remote,omitempty"`
+	// EgressUpstreamNames sends TCP destinations to the upstream by name instead of
+	// the address the foreign vetted, so domain rules in the proxy match. The proxy then
+	// resolves the name again, so it must refuse private and loopback addresses itself.
+	EgressUpstreamNames bool `json:"egress_upstream_names,omitempty"`
 	// DecoyPort is the local port the real sshd was relocated to; unauthorized
 	// probes on the public listen port are proxied here. Default 2022.
 	DecoyPort int `json:"decoy_port,omitempty"`
@@ -41,6 +56,11 @@ type AppConfig struct {
 	// DirectAdmin hosting box — "webserver is functioning normally" on the web ports
 	// and the DirectAdmin panel on :2222).
 	DecoyStyle string `json:"decoy_style,omitempty"`
+	// LegacyHubs decides whether silent peers get a grace period for hubs of
+	// v0.11 and older, which a current hub does not need: "auto" (default; kept
+	// for 7 days after the last such hub authenticated), "on" or "off". Without
+	// the grace a banner-only probe gets sshd's or Dovecot's answer at once.
+	LegacyHubs string `json:"legacy_hubs,omitempty"`
 	// Persona is the coherent server identity the foreign wears — "cpanel",
 	// "directadmin", or "devops" — which determines the mimic set (SSH + 9). Empty
 	// means a custom mimic set was chosen explicitly (via --mimics) rather than a
@@ -49,9 +69,50 @@ type AppConfig struct {
 	// Mimics lists the camouflage listeners the foreign runs (SSH, TLS, ...). If
 	// empty, a single SSH listener is synthesized from ForeignListenPort/DecoyPort.
 	Mimics []MimicListener `json:"mimics,omitempty"`
+	// FrontProxy puts mimic listeners behind a TCP front proxy (nginx stream, HAProxy)
+	// that owns their public port and routes by TLS SNI. It maps a mimic type to the
+	// LOCAL port its listener binds on ListenBind; the mimic's Port stays the public
+	// port the hub dials (and the proxy listens on). Empty = no front proxy.
+	FrontProxy map[string]int `json:"front_proxy,omitempty"`
+	// ListenBind is the address the front-proxied listeners bind to ("" = 127.0.0.1).
+	// It does not affect listeners that are not behind the proxy.
+	ListenBind string `json:"listen_bind,omitempty"`
+	// ProxyProtocol makes the front-proxied listeners require a PROXY protocol header
+	// (v1 or v2), as sent by nginx `proxy_protocol on;` / HAProxy `send-proxy`. Only
+	// allowed with a loopback ListenBind.
+	ProxyProtocol bool `json:"proxy_protocol,omitempty"`
+	// SNIPassthrough is the native alternative to a front proxy: the listener of a
+	// mimic type keeps its public port, reads the TLS ClientHello SNI and forwards
+	// connections whose SNI is listed, raw and unmodified, to a local backend (a panel,
+	// xray, a website). Keyed by mimic type, then by lower-case SNI ("*" = any SNI
+	// other than the tunnel's) to "host:port". The tunnel SNI, the ACME domain and
+	// hellos without SNI always stay with Hedioum. Empty = off.
+	SNIPassthrough map[string]map[string]string `json:"sni_passthrough,omitempty"`
 
-	// Iran Node specific properties
+	// Iran Node specific properties. A relay (role "relay") also keeps its upstream
+	// foreigns here: one node per foreign, its AuthToken is the relay key the foreign
+	// gave in its relay token, and LocalSocksPort is unused (0).
 	ForeignNodes []ForeignNode `json:"foreign_nodes,omitempty"`
+	// Relay (role "relay") also uses the foreign-side inbound fields above (Mimics,
+	// ports, persona, decoys, Domain, FrontProxy, ProxyProtocol) for the apps' pipes.
+}
+
+// FrontProxyLocal returns the local port of a front-proxied listener type. SSH has no
+// SNI, so it is never behind the proxy.
+func (c *AppConfig) FrontProxyLocal(ty string) (int, bool) {
+	if ty == "ssh" {
+		return 0, false
+	}
+	p, ok := c.FrontProxy[ty]
+	return p, ok && p > 0
+}
+
+// FrontProxyBind is the address front-proxied listeners bind to.
+func (c *AppConfig) FrontProxyBind() string {
+	if c.ListenBind == "" {
+		return "127.0.0.1"
+	}
+	return c.ListenBind
 }
 
 // MimicListener is one camouflage listener on the foreign node.
@@ -83,6 +144,13 @@ type ForeignNode struct {
 	// and clients on the LAN/router must reach the SOCKS port — only ever on a
 	// trusted network, since a non-loopback bind exposes an open proxy.
 	SocksBind string `json:"socks_bind,omitempty"`
+	// SocksAllow lists extra client networks (CIDRs) served on a non-loopback
+	// SOCKS bind, beyond the private, loopback, link-local and CGNAT ranges and the
+	// host's own addresses that are always served: a LAN with global IPv6
+	// addresses, or a panel on another server reaching the hub through a
+	// firewall allow-list. "0.0.0.0/0" and "::/0" serve everyone (an open proxy:
+	// only behind a firewall).
+	SocksAllow []string `json:"socks_allow,omitempty"`
 	// TUN mode (optional, per node — mirrors the per-node SOCKS port). When enabled,
 	// this node also exposes an OS-level virtual interface whose traffic is tunnelled
 	// to THIS node's foreign exit. Each node gets its own interface name and /24 so
@@ -116,6 +184,17 @@ type ForeignNode struct {
 	BandwidthLimitMbps  int        `json:"bandwidth_limit_mbps"`  // Target speed (Mbps) per physical connection before scale-up
 	BandwidthJitterMbps int        `json:"bandwidth_jitter_mbps"` // Variance to evade DPI patterns (Chaos Mesh)
 	AuthToken           string     `json:"auth_token"`
+	// DeviceKey, if set, is the key the app's device id is made from instead of
+	// AuthToken: an app on a relay logs in with a key derived for that relay, and its
+	// device id stays the one of its own key on every route. Never saved.
+	DeviceKey string `json:"-"`
+	// E2EKey and E2ERelayID, if set, put the inner layer (internal/e2e) on every stream:
+	// the user's own key and the id of the relay the pipes go to. Never saved.
+	E2EKey     string `json:"-"`
+	E2ERelayID string `json:"-"`
+	// AdaptiveMbps (relay upstreams) lets the per-pipe cap follow the load between the
+	// hub profile and the app profile instead of the fixed BandwidthLimitMbps.
+	AdaptiveMbps bool `json:"adaptive_mbps,omitempty"`
 }
 
 // getConfigPath determines the storage destination for the configuration.
@@ -135,18 +214,33 @@ func getConfigPath() string {
 	return fileName
 }
 
-// LoadConfig reads the configuration state from the persistent storage layer
-func LoadConfig() (*AppConfig, error) {
-	configPath := getConfigPath()
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		return nil, errors.New("configuration file does not exist")
-	}
+// configPath is the config file location; a variable so tests can redirect it.
+var configPath = getConfigPath
 
-	data, err := os.ReadFile(configPath)
+// ErrNoConfig means no configuration file exists yet (a fresh install). Any
+// other LoadConfig error means a file exists but cannot be used, and callers
+// must not overwrite it with a new configuration.
+var ErrNoConfig = errors.New("configuration file does not exist")
+
+// Path returns the configuration file path.
+func Path() string { return configPath() }
+
+// LoadConfig reads the configuration state from the persistent storage layer.
+// It returns ErrNoConfig when the file does not exist.
+func LoadConfig() (*AppConfig, error) {
+	path := configPath()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNoConfig
+	}
 	if err != nil {
 		return nil, err
 	}
-	return parseConfig(data)
+	cfg, err := parseConfig(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s is not a valid configuration (the previous version is kept as %s.bak): %w", path, path, err)
+	}
+	return cfg, nil
 }
 
 // parseConfig unmarshals config JSON and applies backward-compatible defaults.
@@ -162,13 +256,15 @@ func parseConfig(data []byte) (*AppConfig, error) {
 	if cfg.Role == "foreign" && cfg.EgressIPMode == "" {
 		cfg.EgressIPMode = "ipv4" // default: no IPv6 identity leak
 	}
-	if cfg.Role == "foreign" && cfg.DecoyPort == 0 {
+	// A relay wears the same camouflage as a foreign: the same decoy defaults.
+	inbound := cfg.Role == "foreign" || cfg.Role == "relay"
+	if inbound && cfg.DecoyPort == 0 {
 		cfg.DecoyPort = 2022 // default decoy sshd port
 	}
-	if cfg.Role == "foreign" && cfg.HTTPDecoyPort == 0 {
+	if inbound && cfg.HTTPDecoyPort == 0 {
 		cfg.HTTPDecoyPort = 80 // default: serve an Apache decoy on :80 (negative = off)
 	}
-	if cfg.Role == "foreign" && cfg.DecoyStyle == "" {
+	if inbound && cfg.DecoyStyle == "" {
 		cfg.DecoyStyle = "apache" // default persona (backward compatible)
 	}
 	// Synthesize a single SSH listener from the legacy fields if none configured,
@@ -200,7 +296,9 @@ func parseConfig(data []byte) (*AppConfig, error) {
 			}}
 		}
 		if cfg.ForeignNodes[i].MinConnections == 0 {
-			cfg.ForeignNodes[i].MinConnections = 10 // Default baseline: 10 connections
+			// A small warm pool: every pipe is one more long flow to the same server. The
+			// pool adds pipes under load, up to the maximum.
+			cfg.ForeignNodes[i].MinConnections = 6
 		}
 		if cfg.ForeignNodes[i].MaxConnections == 0 {
 			cfg.ForeignNodes[i].MaxConnections = 20 // Default max limit
@@ -217,8 +315,16 @@ func parseConfig(data []byte) (*AppConfig, error) {
 }
 
 // SaveConfig persists the current application configuration state atomically to disk
+//
+// The write is atomic: the new file is written to a temp file in the same
+// directory, synced and renamed over the old one, so a crash or a full disk
+// never leaves a truncated config. The previous config is kept as <path>.bak
+// (an unreadable one as <path>.corrupt-<time>, leaving .bak alone).
 func SaveConfig(cfg *AppConfig) error {
-	configPath := getConfigPath()
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("not saved: %w", err)
+	}
+	path := configPath()
 
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -226,12 +332,56 @@ func SaveConfig(cfg *AppConfig) error {
 	}
 
 	// Ensure the parent directory exists if using localized paths
-	dir := filepath.Dir(configPath)
+	dir := filepath.Dir(path)
 	if dir != "." {
 		_ = os.MkdirAll(dir, 0755)
 	}
 
-	return os.WriteFile(configPath, data, 0600)
+	if old, err := os.ReadFile(path); err == nil && len(old) > 0 {
+		backup := path + ".bak"
+		if _, perr := parseConfig(old); perr != nil {
+			// An unreadable config (replaced only on purpose, e.g. setup-foreign
+			// --force) gets its own dated copy, so the last good .bak survives.
+			backup = path + ".corrupt-" + time.Now().UTC().Format("20060102T150405Z")
+		}
+		if err := writeAtomic(backup, old, 0600); err != nil {
+			return fmt.Errorf("back up %s: %w", path, err)
+		}
+	}
+	return writeAtomic(path, data, 0600)
+}
+
+// writeAtomic writes data to path through a synced temp file and a rename.
+func writeAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	// Persist the rename itself.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 // UpdateForeignNode rewrites an existing node configuration or appends it if missing
@@ -254,4 +404,35 @@ func (cfg *AppConfig) RemoveForeignNode(alias string) bool {
 		}
 	}
 	return false
+}
+
+// NormalizeEgressUpstream validates a SOCKS5 upstream given as "IP:PORT" or
+// "socks5://IP:PORT" and returns it as "IP:PORT". An empty string means "direct". The
+// host must be an IP literal (a name would be resolved outside the SSRF gate) and, unless
+// allowRemote, a loopback address: the hop to the proxy is plain, unauthenticated SOCKS5.
+func NormalizeEgressUpstream(s string, allowRemote bool) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	s = strings.TrimPrefix(s, "socks5://")
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || host == "" {
+		return "", fmt.Errorf("upstream must look like 127.0.0.1:10808 or socks5://127.0.0.1:10808")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("upstream port %q is not valid (1-65535)", port)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", fmt.Errorf("upstream host %q must be an IP address (for example 127.0.0.1), not a name", host)
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() {
+		return "", fmt.Errorf("upstream host %s cannot be dialed", host)
+	}
+	if !ip.IsLoopback() && !allowRemote {
+		return "", fmt.Errorf("upstream %s is not on this host: use a loopback address (127.0.0.1 or ::1), or --allow-remote-upstream if the proxy really runs elsewhere", host)
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(n)), nil
 }

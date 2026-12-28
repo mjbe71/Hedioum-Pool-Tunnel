@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/fatih/color"
+	"github.com/hedioum/Hedioum-Pool-Tunnel/config"
 )
 
 // runSubcommand dispatches a non-flag first argument to a management command.
@@ -19,6 +20,8 @@ func runSubcommand(name string, args []string) {
 		printVersion()
 	case "setup-foreign":
 		cmdSetupForeign(args)
+	case "show-token":
+		cmdShowToken(args)
 	case "setup-iran":
 		cmdSetupIran(args)
 	case "add-node":
@@ -29,8 +32,23 @@ func runSubcommand(name string, args []string) {
 		cmdRemoveNode(args)
 	case "edit-foreign":
 		cmdEditForeign(args)
+	case "front-proxy":
+		cmdFrontProxy(args)
+	case "pairing-token":
+		cmdPairingToken(args)
 	case "install":
 		cmdInstall(args)
+	case "reconcile-unit":
+		// Internal: run by `update` with the new binary so its systemd unit
+		// (sandbox, restart policy) replaces the old one.
+		cfg, err := config.LoadConfig()
+		if err != nil {
+			fail("%v", err)
+		}
+		reconcileUnit(cfg.Role)
+		reconcileAdminUnits(cfg.Role)
+	case "admin-helper":
+		cmdAdminHelper()
 	case "uninstall":
 		cmdUninstall(args)
 	case "update":
@@ -43,6 +61,18 @@ func runSubcommand(name string, args []string) {
 		cmdTestConnection(args)
 	case "check-ip":
 		cmdCheckIP(args)
+	case "users":
+		cmdUsers(args)
+	case "setup-relay":
+		cmdSetupRelay(args)
+	case "relay-add-upstream":
+		cmdRelayAddUpstream(args)
+	case "relay-remove-upstream":
+		cmdRelayRemoveUpstream(args)
+	case "status":
+		cmdStatus(args)
+	case "relays":
+		cmdRelays(args)
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -65,9 +95,13 @@ Usage:
   hedioum-tunnel setup-foreign [flags]   Write the foreign (egress) config
       --listen-port N (default 22)  --decoy-port N (default 2022)
       --egress-mode ipv4|ipv6|dual  --egress-bind-ip IP  --move-ssh  --token HEX
+      --egress-upstream 127.0.0.1:PORT  hand outgoing TCP/UDP to a SOCKS5 proxy on this
+          host (fails closed; '' = direct) [--egress-upstream-names] [--allow-remote-upstream]
+          (also on edit-foreign; see docs/EGRESS_UPSTREAM.md)
 
   hedioum-tunnel edit-foreign [flags]    Edit the foreign config in place (only the
       flags you pass change; token kept unless --token/--rotate-token)
+  hedioum-tunnel show-token              Print this foreign node's pairing token again
   hedioum-tunnel setup-iran   [flags]    Write the Iran (hub) config with one node
   hedioum-tunnel add-node     [flags]    Append a foreign node to the hub config
       --alias NAME  --target HOST:PORT  --socks-port N  --token HEX
@@ -79,9 +113,35 @@ Usage:
   hedioum-tunnel edit-node --alias NAME [flags]  Edit a node in place (only the flags
       you pass change; token kept unless --token/--rotate-token)
   hedioum-tunnel remove-node --alias NAME
+  hedioum-tunnel front-proxy [--kind nginx|haproxy] [--backend HOST:PORT] [--source-ips HUB_IP]   (foreign)
+      Print the nginx/HAProxy config that routes the tunnel's SNI to this foreign's
+      front-proxied listeners (edit-foreign --front-proxy TYPE[,TYPE] [--proxy-protocol]),
+      so the tunnel can share a port such as 443 with a panel or a website. Without
+      --backend, other clients go to Hedioum itself. --source-ips routes the hub by its
+      address so the tunnel can share an SNI with a real service. See docs/FRONT_PROXY.md.
+  hedioum-tunnel pairing-token [--public-ip IP]
+      (foreign) Print the paste-only pairing token for the hub
   hedioum-tunnel speedtest [--node NAME] [--mimic ssh|tls] [--seconds N] [--dir down|up|both]
   hedioum-tunnel probe     [--node NAME]    Test each endpoint (mimic) and report reachability
-  hedioum-tunnel check-ip                   Report the egress IP's reputation (clean vs flagged)
+  hedioum-tunnel check-ip [--node NAME]    Report the egress IP's reputation (on a hub: through the node's tunnel)
+  hedioum-tunnel users [list|add|show|set|remove|reset-key|reset-usage] ...   (foreign)
+      People with keys of their own, each with an optional traffic quota, end date
+      and device limit; 'hedioum-tunnel users help' explains each command.
+  hedioum-tunnel relays [list|add|set|show|remove] ...   (foreign)
+      Relay boxes that carry the apps' streams to this server; 'relays add' prints the
+      relay token for setup-relay, 'relays set' takes the relay's ports after its setup.
+      'hedioum-tunnel relays help' explains each command.
+
+  hedioum-tunnel setup-relay --token RELAY_TOKEN [flags]   Make this machine a relay (v0.14)
+      Apps reach a foreign through the relay: it wears its own persona (--persona,
+      --mimics and the port flags of setup-foreign, --domain, --move-ssh) and carries
+      their streams to the foreign untouched. The relay token comes from
+      'relays add NAME' on the foreign. [--name NAME] [--min N --max N] [--cap MBPS]
+      [--public-ip IP] It prints the 'relays set' line to run on the foreign.
+  hedioum-tunnel relay-add-upstream --token RELAY_TOKEN [--name NAME]   (relay)
+      Serve the users of one more foreign on the same ports
+  hedioum-tunnel relay-remove-upstream --name NAME                     (relay)
+  hedioum-tunnel status [--users]    (relay) Pipes, traffic, health and key sync per foreign
 
 Flags for the default mode:
   --reset            Wipe the config and re-run the setup wizard
@@ -124,10 +184,11 @@ func validTarget(s string) error {
 	return validPort(port)
 }
 
-// validToken requires a non-trivial hex string (the tokens we generate are 32 hex).
+// validToken requires at least 32 hex characters (128 bits, what we generate
+// and what pairing tokens carry): the token is the only key material.
 func validToken(s string) error {
-	if len(s) < 8 {
-		return fmt.Errorf("token too short (need >= 8 chars)")
+	if len(s) < 32 {
+		return fmt.Errorf("token too short (need at least 32 hex characters; generate one with: openssl rand -hex 16)")
 	}
 	for _, c := range s {
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {

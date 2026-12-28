@@ -1,6 +1,8 @@
 package sysutil
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/fatih/color"
@@ -52,6 +55,10 @@ func SelfUpdate(currentVersion string) {
 		return
 	}
 
+	if runtime.GOOS != "linux" { // releases carry Linux server binaries only
+		color.Yellow("[!] %s is available, but self-update works on Linux only.", release.TagName)
+		return
+	}
 	asset := targetAsset()
 	url := assetURL(release, asset)
 	if url == "" {
@@ -64,6 +71,9 @@ func SelfUpdate(currentVersion string) {
 	if err := downloadWithRetry(url, stagePath, downloadAttempts); err != nil {
 		color.Red("[x] Download failed: %v", err)
 		manualHint()
+		return
+	}
+	if !verifyReleaseChecksum(release, asset, stagePath) {
 		return
 	}
 	installStaged(release.TagName)
@@ -103,8 +113,11 @@ func fetchLatestRelease() (*GitHubRelease, error) {
 }
 
 func targetAsset() string {
-	if runtime.GOARCH == "arm64" {
+	switch runtime.GOARCH {
+	case "arm64":
 		return "hedioum-tunnel-arm64"
+	case "arm": // built with GOARM=7, as the releases are
+		return "hedioum-tunnel-armv7"
 	}
 	return "hedioum-tunnel"
 }
@@ -148,6 +161,11 @@ func installStaged(label string) {
 	}
 	os.Chmod(stagePath, 0755)
 
+	// What the new version must keep serving, and the unit to restore if it
+	// does not (the new binary rewrites the unit below).
+	want := listeningNow()
+	oldUnit, _ := os.ReadFile(unitPath)
+
 	color.Cyan("[*] Backing up the current binary...")
 	if err := os.Rename(binaryPath, backupPath); err != nil {
 		color.Red("[x] Failed to create backup: %v", err)
@@ -155,22 +173,85 @@ func installStaged(label string) {
 	}
 	if err := os.Rename(stagePath, binaryPath); err != nil {
 		color.Red("[x] Failed to deploy new binary; rolling back...")
-		rollback()
+		rollback(oldUnit)
 		return
 	}
 	os.Chmod(binaryPath, 0755)
 
+	// Let the new binary write its own systemd unit (hardening and restart
+	// policy change between versions). Older binaries do not know the command;
+	// that is fine.
+	_ = exec.Command(binaryPath, "reconcile-unit").Run()
+
 	color.Cyan("[*] Restarting daemon...")
 	exec.Command("systemctl", "restart", "hedioum.service").Run()
-	time.Sleep(2 * time.Second)
-	if err := exec.Command("systemctl", "is-active", "--quiet", "hedioum.service").Run(); err != nil {
-		color.HiRed("[!] New version failed to start; rolling back!")
-		rollback()
+	if !waitHealthy(healthTimeout, want) {
+		color.HiRed("[!] New version failed to start or lost a listener (%s); rolling back!", strings.Join(want, ", "))
+		rollback(oldUnit)
 		return
 	}
 
 	os.Remove(backupPath)
 	color.Green("\n[✓] Update successful (%s).", label)
+}
+
+// verifyReleaseChecksum checks the downloaded asset against the release's
+// SHA256SUMS file when the release publishes one. It returns false (and the
+// update stops) on a mismatch or when SHA256SUMS exists but cannot be fetched.
+// Releases without SHA256SUMS are installed with a warning.
+func verifyReleaseChecksum(release *GitHubRelease, asset, path string) bool {
+	sumsURL := assetURL(release, "SHA256SUMS")
+	if sumsURL == "" {
+		color.Yellow("[-] Release %s publishes no SHA256SUMS; the binary is not checksum-verified.", release.TagName)
+		return true
+	}
+	sumsPath := path + ".sums"
+	defer os.Remove(sumsPath)
+	if err := downloadWithRetry(sumsURL, sumsPath, downloadAttempts); err != nil {
+		color.Red("[x] Could not download SHA256SUMS: %v", err)
+		return false
+	}
+	sums, err := os.ReadFile(sumsPath)
+	if err != nil {
+		color.Red("[x] Could not read SHA256SUMS: %v", err)
+		return false
+	}
+	want, ok := checksumFor(sums, asset)
+	if !ok {
+		color.Red("[x] SHA256SUMS has no entry for %s.", asset)
+		return false
+	}
+	got, err := fileSHA256(path)
+	if err != nil || got != want {
+		color.Red("[x] Checksum mismatch for %s (got %s, want %s); not installing.", asset, got, want)
+		return false
+	}
+	color.Green("[✓] SHA-256 verified.")
+	return true
+}
+
+// checksumFor finds name in a sha256sum-format file ("<hex>  <name>").
+func checksumFor(sums []byte, name string) (string, bool) {
+	for _, line := range strings.Split(string(sums), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == name && len(f[0]) == 64 {
+			return strings.ToLower(f[0]), true
+		}
+	}
+	return "", false
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // copyFile copies src to dst (used for the manual --file path; handles src on a
@@ -194,13 +275,38 @@ func copyFile(src, dst string) error {
 }
 
 // rollback restores the previous binary and restarts the service
-func rollback() {
+// unitPath is the installed systemd unit.
+const unitPath = "/etc/systemd/system/hedioum.service"
+
+// rollback restores the previous binary and, when given, the previous unit text
+// (the new binary may have rewritten it), then restarts the service.
+func rollback(oldUnit []byte) {
 	if err := os.Rename(backupPath, binaryPath); err != nil {
 		color.Red("[x] FATAL: Rollback failed! Manual intervention required.")
 		return
 	}
+	if len(oldUnit) > 0 {
+		if err := os.WriteFile(unitPath, oldUnit, 0644); err != nil {
+			color.Red("[x] Could not restore the previous systemd unit: %v", err)
+		}
+		exec.Command("systemctl", "daemon-reload").Run()
+	}
 	exec.Command("systemctl", "restart", "hedioum.service").Run()
 	color.Yellow("[-] System has been successfully rolled back to the previous version.")
+}
+
+// sshdListensOn reports whether sshd's effective config listens on port.
+func sshdListensOn(port int) bool {
+	dump, err := exec.Command(sshdBinary(), "-T").Output()
+	if err != nil {
+		return true // unknown: assume yes
+	}
+	for _, p := range sshdPorts(string(dump)) {
+		if p == port {
+			return true
+		}
+	}
+	return false
 }
 
 // Uninstall safely purges all Hedioum components from the server
@@ -209,21 +315,40 @@ func Uninstall() {
 	exec.Command("systemctl", "stop", "hedioum.service").Run()
 	exec.Command("systemctl", "disable", "hedioum.service").Run()
 
+	// The helper that updates and restarts the server for the owner's app.
+	exec.Command("systemctl", "disable", "--now", "hedioum-admin.path").Run()
+	os.Remove("/etc/systemd/system/hedioum-admin.path")
+	os.Remove("/etc/systemd/system/hedioum-admin.service")
+	// What an unconfirmed update kept: a later install must not take it back.
+	os.RemoveAll("/var/lib/hedioum-undo")
+
 	color.Yellow("[*] Removing Systemd service file...")
-	os.Remove("/etc/systemd/system/hedioum.service")
+	os.Remove(unitPath)
+	os.Remove(unitPath + ".bak") // left by a unit self-heal
 	exec.Command("systemctl", "daemon-reload").Run()
 
 	color.Yellow("[*] Removing binaries and configuration files...")
 	os.RemoveAll("/etc/hedioum")
+	os.RemoveAll("/var/lib/hedioum") // the replay journal and the legacy-hub record
 	os.Remove(binaryPath)
 	os.Remove(backupPath)
 
-	if isUFWActive() {
+	color.Yellow("[*] Removing hedioum's sshd drop-ins...")
+	ports, err := RemoveSSHDDropIns()
+	switch {
+	case err != nil:
+		color.Red("[!] %v", err)
+	case ports != nil:
+		color.Green("[✓] sshd drop-ins removed; sshd now listens on %v.", ports)
+	}
+	if isUFWActive() && !sshdListensOn(2022) { // never remove the way in
 		color.Yellow("[*] Removing UFW firewall rule for port 2022...")
 		exec.Command("ufw", "delete", "allow", "2022/tcp").Run()
 	}
 
 	color.Green("[✓] Hedioum has been completely removed from this system.")
-	color.HiRed("IMPORTANT: Remember to manually change your SSH port back to 22 in '/etc/ssh/sshd_config' if you moved it during installation!")
+	if ports == nil {
+		color.HiRed("IMPORTANT: if you moved SSH during installation, change its port back in '/etc/ssh/sshd_config' yourself.")
+	}
 	os.Exit(0)
 }

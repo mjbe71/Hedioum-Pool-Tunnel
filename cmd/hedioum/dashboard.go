@@ -19,6 +19,10 @@ import (
 
 func runInteractiveDashboard(cfg *config.AppConfig) {
 	printHeader()
+	if cfg.Role == "relay" {
+		showRelayDashboard(cfg)
+		return
+	}
 
 	for {
 		var action string
@@ -47,6 +51,7 @@ func runInteractiveDashboard(cfg *config.AppConfig) {
 				"4. Rotate Authentication Token",
 				"5. Check Egress IP Reputation",
 				"6. Restart the Service",
+				"7. Advanced Settings (front proxy such as nginx on 443, pairing token)",
 			)
 		}
 
@@ -122,8 +127,9 @@ func runInteractiveDashboard(cfg *config.AppConfig) {
 				}
 				fmt.Printf(" ├─ Persona     : %s (%d mimics)\n", personaLabel, len(cfg.Mimics))
 				fmt.Printf(" ├─ Listen Port : %d\n", cfg.ForeignListenPort)
-				fmt.Printf(" └─ Auth Token  : %s\n", color.HiYellowString(cfg.AuthToken))
-				color.HiBlack("    (Use this token when configuring your Iran Hub)")
+				fmt.Printf(" └─ Auth Token  : %s\n", color.HiYellowString(maskToken(cfg.AuthToken)))
+				color.HiBlack("    (masked; print the full pairing token for your Iran Hub with: hedioum-tunnel pairing-token)")
+				printRelaysSummary()
 			}
 
 		case strings.Contains(action, "View Real-time Logs"):
@@ -141,8 +147,9 @@ func runInteractiveDashboard(cfg *config.AppConfig) {
 			}
 
 		case strings.Contains(action, "Edit Foreign Configuration"):
-			editForeignConfig(cfg)
-			saveAndRestart(cfg)
+			if editForeignConfig(cfg) {
+				saveAndRestart(cfg)
+			}
 
 		case strings.Contains(action, "Remove Existing Egress Node"):
 			if len(cfg.ForeignNodes) == 0 {
@@ -173,6 +180,9 @@ func runInteractiveDashboard(cfg *config.AppConfig) {
 
 		case strings.Contains(action, "IP Reputation"):
 			cmdCheckIP(nil)
+
+		case strings.Contains(action, "Advanced Settings (front proxy"):
+			runForeignAdvancedMenu(cfg)
 
 		case strings.Contains(action, "Restart the Service"):
 			color.HiBlue("\n[*] Restarting hedioum.service (re-warms every pool)...")
@@ -335,4 +345,13 @@ func runInterruptible(name string, arg ...string) {
 	_ = cmd.Run()
 	close(done)
 	signal.Stop(sig)
+}
+
+// maskToken shows only the ends of a secret, for status screens that may be
+// shared or recorded.
+func maskToken(t string) string {
+	if len(t) <= 8 {
+		return strings.Repeat("*", len(t))
+	}
+	return t[:4] + strings.Repeat("*", len(t)-8) + t[len(t)-4:]
 }

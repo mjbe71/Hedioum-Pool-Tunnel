@@ -18,6 +18,8 @@
 package securestream
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/rand"
@@ -138,6 +140,17 @@ func ClientHandshake(conn net.Conn, r io.Reader, token string) (*SecureConn, err
 	saltS := make([]byte, saltSize)
 	if _, err := io.ReadFull(r, saltS); err != nil {
 		return nil, fmt.Errorf("read server salt: %w", err)
+	}
+	// Both directions derive their key the same way from their own salt, so a
+	// peer that echoes our salt would make our own frames decrypt as the
+	// server's (reflection). A real server draws a fresh random salt.
+	if subtle.ConstantTimeCompare(saltS, saltC) == 1 {
+		return nil, errors.New("securestream: server echoed the client salt (reflection)")
+	}
+	// A server that handed us to its real sshd answers with an SSH KEXINIT
+	// packet instead of a salt: fail the dial now rather than at the first ping.
+	if n := binary.BigEndian.Uint32(saltS[:4]); n >= 16 && n <= 35000 && saltS[4] >= 4 && uint32(saltS[4]) < n && saltS[5] == 20 {
+		return nil, errors.New("securestream: server answered with an SSH key exchange (handed to sshd)")
 	}
 	rKey, err := deriveKey(psk, saltS)
 	if err != nil {
@@ -362,4 +375,68 @@ func fillRandom(b []byte) {
 		binary.LittleEndian.PutUint64(t[:], mrand.Uint64())
 		copy(b[i:], t[:])
 	}
+}
+
+// SaltSize is the length of the client salt that starts a client's auth.
+const SaltSize = saltSize
+
+// IsClientAuth reports whether b starts with a valid client salt and auth frame
+// for token (the first bytes ClientHandshake writes). It checks the frame
+// offline and does not touch any replay filter.
+func IsClientAuth(token string, b []byte) bool {
+	if len(b) < saltSize+lenHdrLen+tagSize+authPlain+tagSize {
+		return false
+	}
+	key, err := deriveKey([]byte(token), b[:saltSize])
+	if err != nil {
+		return false
+	}
+	aead, err := chacha20poly1305.New(key)
+	if err != nil {
+		return false
+	}
+	sc := newSecureConn(nil, bytes.NewReader(b[saltSize:]))
+	sc.rAEAD = aead
+	plain, err := sc.readChunk()
+	return err == nil && subtle.ConstantTimeCompare(plain, magic[:]) == 1
+}
+
+// ServerHandshakeKeys is ServerHandshake for a set of keys (a server with users):
+// it finds the key the client used from the salt and the sealed length of its first
+// frame, then runs ServerHandshake with that key, which checks the whole frame and
+// the replay filter. Every key is tried, so the time taken does not tell which one
+// matched. With one key it is exactly ServerHandshake.
+func ServerHandshakeKeys(conn net.Conn, br *bufio.Reader, keys []string, filter *ReplayFilter) (*SecureConn, string, error) {
+	if len(keys) == 1 {
+		sc, err := ServerHandshake(conn, br, keys[0], filter)
+		return sc, keys[0], err
+	}
+	_ = conn.SetDeadline(time.Now().Add(hsDeadline))
+	head, err := br.Peek(saltSize + lenHdrLen + tagSize)
+	_ = conn.SetDeadline(time.Time{})
+	if err != nil {
+		return nil, "", fmt.Errorf("read client salt: %w", err)
+	}
+	salt, sealed := head[:saltSize], head[saltSize:]
+	var zero [nonceSize]byte
+	buf := make([]byte, 0, lenHdrLen)
+	match := -1
+	for i, k := range keys {
+		key, err := deriveKey([]byte(k), salt)
+		if err != nil {
+			continue
+		}
+		aead, err := chacha20poly1305.New(key)
+		if err != nil {
+			continue
+		}
+		if _, err := aead.Open(buf[:0], zero[:], sealed, nil); err == nil && match < 0 {
+			match = i
+		}
+	}
+	if match < 0 {
+		return nil, "", ErrAuth
+	}
+	sc, err := ServerHandshake(conn, br, keys[match], filter)
+	return sc, keys[match], err
 }

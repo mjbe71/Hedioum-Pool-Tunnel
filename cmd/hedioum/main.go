@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,6 +16,8 @@ import (
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/firewall"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/ingress"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/logging"
+	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/relay"
+	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/sysutil"
 	"golang.org/x/term"
 )
 
@@ -34,7 +38,7 @@ import (
 // ip_forward), with a RouterOS-7.22 ip-rule-priority guard. Validated end-to-end on
 // a real RouterOS CHR and on a plain Linux router. Wire protocol UNCHANGED since
 // v0.8.0; gateway/TUN are hub-side only, so v0.11 hubs interoperate with v0.9 foreigns.
-const AppVersion = "v0.11.1"
+const AppVersion = "v0.14.0"
 
 func main() {
 	// Management subcommands (a non-flag first argument): install, setup-*, etc.
@@ -73,6 +77,11 @@ func main() {
 
 	isFirstLaunch := false
 	cfg, err := config.LoadConfig()
+	if err != nil && !errors.Is(err, config.ErrNoConfig) {
+		// A config exists but cannot be read: never run the wizard over it (that
+		// would replace every token and node). Exit non-zero so systemd shows it.
+		fail("%v\nFix the file, or restore the previous version: cp %s.bak %s", err, config.Path(), config.Path())
+	}
 	if err != nil {
 		isFirstLaunch = true
 		// The setup wizard needs an interactive terminal. When stdin is not a TTY
@@ -117,11 +126,28 @@ func main() {
 func runDaemon(cfg *config.AppConfig) {
 	logging.Init(false) // level via HEDIOUM_LOG_LEVEL (debug|info|warn|error)
 	slog.Info("hedioum daemon starting", "version", AppVersion, "role", cfg.Role)
+	if err := cfg.Validate(); err != nil {
+		slog.Warn("configuration has a conflict; fix it with edit-foreign/edit-node", "err", err)
+	}
 	switch cfg.Role {
 	case "foreign":
-		egress.StartForeignDaemon(cfg)
+		egress.Version = Version // told to clients that ask, inside the tunnel
+		if err := egress.StartForeignDaemon(cfg); err != nil {
+			// Exit non-zero so systemd (and the update health check) sees the
+			// failure instead of an "active" daemon with no listener.
+			slog.Error("egress failed to start", "err", err)
+			os.Exit(1)
+		}
+	case "relay":
+		if err := relay.Start(cfg, Version); err != nil {
+			slog.Error("relay failed to start", "err", err)
+			os.Exit(1)
+		}
 	case "iran":
-		ingress.StartIranHub(cfg)
+		if err := ingress.StartIranHub(cfg); err != nil {
+			slog.Error("hub failed to start", "err", err)
+			os.Exit(1)
+		}
 	default:
 		// Fail securely if role is corrupted or undefined.
 		slog.Error("undefined role in config; refusing to start", "role", cfg.Role)
@@ -138,8 +164,53 @@ func handleOpenFirewall() {
 		color.Yellow("[-] open-firewall: no configuration yet (%v); nothing to do.", err)
 		return
 	}
-	if cfg.Role != "foreign" {
+	if cfg.Role == "foreign" && restoreUnconfirmedUpdate() {
+		color.Yellow("[-] An update through the tunnel was not confirmed before the server went down; the program it replaced is back. Restarting under it.")
+		os.Exit(1)
+	}
+	if selfHealUnit(cfg.Role) {
+		color.Yellow("[-] The systemd unit differed from this version's and has been replaced (the old one is kept as %s.bak; put your own changes in a drop-in with 'systemctl edit hedioum'); restarting under the new unit.", installUnitPath)
+		os.Exit(1)
+	}
+	reconcileAdminUnits(cfg.Role)
+	tuneTCPMemory()
+	if cfg.Role == "iran" {
+		prepareGatewayForwarding(cfg)
 		return
+	}
+	if cfg.Role != "foreign" && cfg.Role != "relay" {
+		return
+	}
+	// The sandboxed daemon can write only /etc/hedioum/tls (its certificate
+	// cache) and /etc/hedioum/users; create them here, where /etc/hedioum is
+	// still writable.
+	if err := os.MkdirAll(tlsCacheDir, 0700); err != nil {
+		color.Yellow("[-] Could not create %s: %v", tlsCacheDir, err)
+	}
+	if cfg.Role == "relay" {
+		// A relay keeps its users' keys and its status in its state directory.
+		for _, d := range relayStateDirs() {
+			if err := os.MkdirAll(d, 0700); err != nil {
+				color.Yellow("[-] Could not create %s: %v", d, err)
+			}
+		}
+	} else if err := os.MkdirAll(config.UsersDir(), 0700); err != nil {
+		// ... and the users directory (the users file and their usage), which the
+		// daemon writes when the owner's app manages users through the tunnel.
+		color.Yellow("[-] Could not create %s: %v", config.UsersDir(), err)
+	}
+
+	if usesLocalSSHDecoy(cfg) {
+		changed, warning, err := sysutil.ExemptLoopbackFromSSHDPenalties()
+		switch {
+		case err != nil:
+			color.Yellow("[-] sshd: %v", err)
+		case changed:
+			color.Green("[✓] sshd no longer penalizes the connections the SSH mimic forwards from loopback.")
+		}
+		if warning != "" {
+			color.Yellow("[!] %s", warning)
+		}
 	}
 
 	for _, port := range firewallPorts(cfg) {
@@ -156,28 +227,80 @@ func handleOpenFirewall() {
 	}
 }
 
+// usesLocalSSHDecoy reports whether an SSH mimic forwards strangers to an sshd
+// on this host.
+func usesLocalSSHDecoy(cfg *config.AppConfig) bool {
+	for _, ml := range cfg.Mimics {
+		if ml.Type != "ssh" {
+			continue
+		}
+		if ml.Decoy == "" {
+			return true
+		}
+		if host, _, err := net.SplitHostPort(ml.Decoy); err == nil {
+			if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() || host == "localhost" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tlsCacheDir is the foreign's certificate cache (the egress' tlsCertDir).
+const tlsCacheDir = "/etc/hedioum/tls"
+
+// prepareGatewayForwarding turns IPv4 forwarding on for a hub with a gateway
+// node. The daemon cannot do it under ProtectKernelTunables; this runs in the
+// privileged pre-start step.
+func prepareGatewayForwarding(cfg *config.AppConfig) {
+	for _, n := range cfg.ForeignNodes {
+		if n.GatewayEnabled {
+			if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0644); err != nil {
+				color.Yellow("[-] Could not enable IPv4 forwarding for gateway mode: %v", err)
+			}
+			return
+		}
+	}
+}
+
 // firewallPorts returns every port the foreign egress must open: one per
 // camouflage listener. parseConfig always populates Mimics for a foreign node
 // (synthesizing a single SSH listener for legacy configs), so every active mimic
 // gets a rule — not just the legacy SSH port. Falls back to the legacy port only
 // if Mimics is somehow empty.
+//
+// A listener behind a front proxy keeps its public port in Mimics: with a loopback
+// bind the proxy runs on this host and listens on that public port, so it is opened
+// as before (the rules are re-added on every daemon start, which is what keeps an
+// iptables-only host working after a reboot). With a non-loopback bind the proxy runs
+// elsewhere and must reach the local listener port, so that port is opened instead.
 func firewallPorts(cfg *config.AppConfig) []int {
-	ports := make([]int, 0, len(cfg.Mimics))
-	for _, ml := range cfg.Mimics {
-		if ml.Port != 0 {
-			ports = append(ports, ml.Port)
+	ports := make([]int, 0, len(cfg.Mimics)+1)
+	seen := map[int]bool{}
+	add := func(p int) {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
 		}
+	}
+	remoteProxy := !isLoopbackBind(cfg.FrontProxyBind())
+	for _, ml := range cfg.Mimics {
+		if local, ok := cfg.FrontProxyLocal(ml.Type); ok && remoteProxy {
+			add(local)
+			continue
+		}
+		add(ml.Port)
 	}
 	if len(ports) == 0 {
 		port := cfg.ForeignListenPort
 		if port == 0 {
 			port = 22
 		}
-		ports = append(ports, port)
+		add(port)
 	}
 	// The plaintext HTTP (Apache) decoy port, when enabled.
 	if cfg.HTTPDecoyPort > 0 {
-		ports = append(ports, cfg.HTTPDecoyPort)
+		add(cfg.HTTPDecoyPort)
 	}
 	return ports
 }
@@ -200,6 +323,7 @@ func printSetupHint() {
 	color.HiWhite("\nConfigure non-interactively, then start the service:")
 	color.HiWhite("  Foreign: hedioum-tunnel setup-foreign            (auto-picks a persona; prints a pairing token)")
 	color.HiWhite("  Iran:    hedioum-tunnel setup-iran --alias NAME --token <PAIRING_TOKEN> --socks-port N")
+	color.HiWhite("  Relay:   hedioum-tunnel setup-relay --token <RELAY_TOKEN>   (from 'relays add' on the foreign)")
 	color.HiWhite("  Then:    systemctl start hedioum.service")
 	color.HiBlack("  (The pairing token carries the IP, ports and persona — no --target-ip/--mimics needed.)")
 	color.HiBlack("  (Or run 'hedioum-tunnel' on an interactive terminal for the guided wizard.)")

@@ -11,6 +11,7 @@ import (
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/fatih/color"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/config"
+	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/egress"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/pairing"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/persona"
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/sysutil"
@@ -45,6 +46,9 @@ func runSetupWizard() *config.AppConfig {
 	if err := config.SaveConfig(cfg); err != nil {
 		color.Red("[x] Fatal: Failed to persist state: %v", err)
 		os.Exit(1)
+	}
+	if cfg.Role == "foreign" {
+		_ = egress.MarkFreshInstall() // a new token: no old hub can be using it
 	}
 	// Align the systemd sandbox with the role: the hub is TUN-capable (CAP_NET_ADMIN),
 	// the foreign stays locked to CAP_NET_BIND_SERVICE.
@@ -227,7 +231,7 @@ func setupIranNode(cfg *config.AppConfig, isFirstTime bool) {
 		},
 		{
 			Name:   "minconnections",
-			Prompt: &survey.Input{Message: "Min Physical Connections (Warm-up pool baseline):", Default: "10"},
+			Prompt: &survey.Input{Message: "Min Physical Connections (Warm-up pool baseline):", Default: "6"},
 		},
 		{
 			Name:   "maxconnections",
@@ -244,7 +248,7 @@ func setupIranNode(cfg *config.AppConfig, isFirstTime bool) {
 		{
 			Name:     "authtoken",
 			Prompt:   &survey.Input{Message: "Pairing token from the egress server (carries IP/ports/persona; a legacy auth token also works):"},
-			Validate: survey.Required,
+			Validate: validPairingOrToken,
 		},
 	}
 
@@ -296,7 +300,7 @@ func setupIranNode(cfg *config.AppConfig, isFirstTime bool) {
 	// Safely parse all integer inputs, falling back to defaults if empty or invalid (0)
 	node.TargetPort = clampPort(answers.TargetPort, 22)
 	node.LocalSocksPort = clampPort(answers.LocalSocksPort, clampPort(suggestedSocksPort, socksPortBase))
-	node.MinConnections = safeAtoi(answers.MinConnections, 10)
+	node.MinConnections = safeAtoi(answers.MinConnections, 6)
 	node.MaxConnections = safeAtoi(answers.MaxConnections, 20)
 	node.BandwidthLimitMbps = safeAtoi(answers.BandwidthLimit, 8)
 	node.BandwidthJitterMbps = safeAtoi(answers.BandwidthJitter, 2)
@@ -599,4 +603,15 @@ func containsStr(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// validPairingOrToken accepts a v2 pairing token or a legacy hex auth token of
+// at least 32 characters.
+func validPairingOrToken(ans interface{}) error {
+	v, _ := ans.(string)
+	v = strings.TrimSpace(v)
+	if _, isV2, err := pairing.Decode(v); err == nil && isV2 {
+		return nil
+	}
+	return validToken(v)
 }
