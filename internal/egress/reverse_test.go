@@ -95,11 +95,11 @@ func TestReverseRedialBacksOffAfterRejectedPipe(t *testing.T) {
 	}
 }
 
-func TestReverseRetirementRedialsWhileExistingStreamStaysOpen(t *testing.T) {
+func TestReverseScalesAndRetiresWithoutInterruptingExistingStreams(t *testing.T) {
 	ln, handler, token := reverseTestHub(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go runReverseHub(ctx, config.ReverseHub{Address: ln.Addr().String(), Token: token, Pipes: 3})
+	go runReverseHub(ctx, config.ReverseHub{Address: ln.Addr().String(), Token: token, Pipes: 3, MaxPipes: 4})
 
 	type pipe struct {
 		session *yamux.Session
@@ -154,11 +154,17 @@ func TestReverseRetirementRedialsWhileExistingStreamStaysOpen(t *testing.T) {
 	first := accept(5 * time.Second)
 	accept(5 * time.Second)
 	accept(5 * time.Second)
-	stream, err := first.session.OpenStream()
-	if err != nil {
-		t.Fatal(err)
+	streams := make([]*yamux.Stream, 0, 18)
+	for range cap(streams) {
+		stream, err := first.session.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { stream.Close() })
+		streams = append(streams, stream)
 	}
-	defer stream.Close()
+	accept(6 * time.Second) // three loaded pipes scale up to four
+	stream := streams[0]
 	if _, err := first.control.Write([]byte{reverse.Retiring}); err != nil {
 		t.Fatal(err)
 	}
