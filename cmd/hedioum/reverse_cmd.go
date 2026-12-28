@@ -19,6 +19,7 @@ func cmdReverseIran(args []string) {
 	bind := flags.String("listen", "", "Opt in to a reverse listener on this IP:port")
 	allow := flags.String("allow", "", "Foreign source CIDR")
 	proxyProtocol := flags.Bool("proxy-protocol", false, "Require a PROXY header from a loopback front proxy")
+	shareWith := flags.String("share-with", "", "Reuse the reverse socket of an existing node")
 	advertise := flags.String("advertise", "", "Hub address the foreign can reach (host:port)")
 	pipes := flags.Int("pipes", 3, "Fixed number of reverse pipes (including two UDP pipes)")
 	off := flags.Bool("off", false, "Restore ordinary forward dialing")
@@ -29,6 +30,21 @@ func cmdReverseIran(args []string) {
 	}
 	if cfg.Role != "iran" || *alias == "" {
 		fail("reverse-iran requires an Iran hub config and --alias")
+	}
+	if *shareWith != "" {
+		if *off || *bind != "" || *proxyProtocol || strings.EqualFold(*shareWith, *alias) || !cfg.SharedReverseAuth {
+			fail("--share-with requires shared auth, a different node and no --listen, --proxy-protocol or --off")
+		}
+		for _, node := range cfg.ForeignNodes {
+			if strings.EqualFold(node.Alias, *shareWith) && node.ReverseListener != nil {
+				*bind = node.ReverseListener.Bind
+				*proxyProtocol = node.ReverseListener.ProxyProtocol
+				break
+			}
+		}
+		if *bind == "" {
+			fail("node %q has no reverse listener", *shareWith)
+		}
 	}
 	for i := range cfg.ForeignNodes {
 		node := &cfg.ForeignNodes[i]
@@ -71,6 +87,28 @@ func cmdReverseIran(args []string) {
 		return
 	}
 	fail("node %q not found", *alias)
+}
+
+func cmdReverseSharedAuth(args []string) {
+	flags := flag.NewFlagSet("reverse-shared-auth", flag.ExitOnError)
+	on := flags.Bool("on", false, "Allow reverse nodes with distinct keys to share a socket")
+	off := flags.Bool("off", false, "Require a dedicated socket for each reverse node")
+	flags.Parse(args)
+	if *on == *off {
+		fail("pass exactly one of --on or --off")
+	}
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		fail("%v", err)
+	}
+	if cfg.Role != "iran" {
+		fail("reverse-shared-auth requires an Iran hub config")
+	}
+	cfg.SharedReverseAuth = *on
+	if err := config.SaveConfig(cfg); err != nil {
+		fail("%v", err)
+	}
+	fmt.Fprintln(os.Stderr, "Restart the hub to apply shared reverse authentication settings.")
 }
 
 func cmdReverseForeign(args []string) {

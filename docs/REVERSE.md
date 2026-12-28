@@ -48,3 +48,12 @@ connection to that backend and send a PROXY protocol header. The listener
 requires loopback when PROXY protocol is enabled and applies `--allow` to
 the client IP carried by the proxy. Preserve the original TLS stream through
 the proxy. The advertised port is what the foreign dials.
+
+On a hub with multiple foreign nodes, each node normally uses a dedicated
+reverse listener. To deliberately share one listener, run
+`hedioum-tunnel reverse-shared-auth --on`, then configure the additional node with
+`reverse-iran --alias SECOND --share-with FIRST --allow SECOND_CIDR --advertise HUB_ADDRESS:PORT`.
+The shared socket inherits the first node's PROXY protocol setting. Each
+foreign has a separate token and source CIDR, both checked for its own pool.
+To turn shared auth off, move the nodes to separate addresses or disable
+their reverse listeners before running `reverse-shared-auth --off`.

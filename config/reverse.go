@@ -46,16 +46,17 @@ func (cfg *AppConfig) ValidateReverse() error {
 			return err
 		}
 	}
-	seen := false
+	binds := make(map[netip.AddrPort]*ReverseListener)
+	tokens := make(map[string]bool)
 	for _, node := range cfg.ForeignNodes {
 		listener := node.ReverseListener
 		if listener == nil {
 			continue
 		}
-		if seen || cfg.Role != "iran" || !validReverseToken(listener.Token) || listener.Token == node.AuthToken {
-			return fmt.Errorf("reverse_listener requires one hub node and a separate token")
+		if cfg.Role != "iran" || !validReverseToken(listener.Token) || listener.Token == node.AuthToken || tokens[listener.Token] {
+			return fmt.Errorf("each reverse listener requires the iran role and a distinct token")
 		}
-		seen = true
+		tokens[listener.Token] = true
 		host, err := checkReverseAddress(listener.Bind)
 		if err != nil {
 			return err
@@ -67,6 +68,14 @@ func (cfg *AppConfig) ValidateReverse() error {
 		if listener.ProxyProtocol && !ip.Unmap().IsLoopback() {
 			return fmt.Errorf("reverse listener with PROXY protocol must bind to loopback")
 		}
+		addr, err := netip.ParseAddrPort(listener.Bind)
+		if err != nil {
+			return fmt.Errorf("invalid reverse bind address")
+		}
+		if prior := binds[addr]; prior != nil && (!cfg.SharedReverseAuth || prior.ProxyProtocol != listener.ProxyProtocol) {
+			return fmt.Errorf("reverse nodes on the same socket require shared_reverse_auth and matching PROXY protocol")
+		}
+		binds[addr] = listener
 		prefix, err := netip.ParsePrefix(listener.Allow)
 		if err != nil || prefix.Bits() == 0 {
 			return fmt.Errorf("reverse listener requires a source CIDR allowlist")

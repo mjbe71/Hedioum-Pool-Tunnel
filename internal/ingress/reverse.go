@@ -23,15 +23,31 @@ type reverseListener struct {
 	serve func()
 }
 
-func bindReverse(node config.ForeignNode, manager *pool.HubManager, certDir string) (*reverseListener, error) {
-	settings := node.ReverseListener
+type reverseRoute struct {
+	alias string
+	allow netip.Prefix
+}
+
+func (r reverseRoute) allows(source netip.Addr) bool {
+	return r.allow.Contains(source) || r.allow.Contains(source.Unmap())
+}
+
+func bindReverseGroup(nodes []config.ForeignNode, manager *pool.HubManager, certDir string) (*reverseListener, error) {
+	settings := nodes[0].ReverseListener
 	address, err := netip.ParseAddrPort(settings.Bind)
 	if err != nil {
 		return nil, err
 	}
-	allowed, err := netip.ParsePrefix(settings.Allow)
-	if err != nil {
-		return nil, err
+	routes := make(map[string]reverseRoute, len(nodes))
+	keys := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		allowed, err := netip.ParsePrefix(node.ReverseListener.Allow)
+		if err != nil {
+			return nil, err
+		}
+		token := node.ReverseListener.Token
+		keys = append(keys, token)
+		routes[token] = reverseRoute{alias: node.Alias, allow: allowed}
 	}
 	cert, err := tlscert.NewCertManager(certDir, "", "", "")
 	if err != nil {
@@ -40,10 +56,19 @@ func bindReverse(node config.ForeignNode, manager *pool.HubManager, certDir stri
 	ml := config.MimicListener{Type: "tls", Port: int(address.Port())}
 	server := &inbound.Server{
 		Cfg:     &config.AppConfig{AuthToken: settings.Token},
+		Keys:    func() []string { return keys },
 		Filter:  securestream.NewReplayFilter(0),
 		CertMgr: cert,
 		Compat:  mimic.NewCompat("off", ""),
-		OnPipe:  func(pipe inbound.Pipe) { adoptReverse(pipe, node.Alias, manager) },
+		OnPipe: func(pipe inbound.Pipe) {
+			route, known := routes[mimic.KeyOf(pipe.Conn)]
+			source, err := netip.ParseAddr(pipe.ClientIP)
+			if !known || err != nil || !route.allows(source) {
+				pipe.Conn.Close()
+				return
+			}
+			adoptReverse(pipe, route.alias, manager)
+		},
 	}
 	handler, err := server.BuildMimic(ml)
 	if err != nil {
@@ -73,7 +98,14 @@ func bindReverse(node config.ForeignNode, manager *pool.HubManager, certDir stri
 					}
 					source, err = netip.ParseAddr(inbound.PeerIP(peer))
 				}
-				if err != nil || (!allowed.Contains(source) && !allowed.Contains(source.Unmap())) {
+				allowed := false
+				for _, route := range routes {
+					if route.allows(source) {
+						allowed = true
+						break
+					}
+				}
+				if err != nil || !allowed {
 					release()
 					conn.Close()
 					return

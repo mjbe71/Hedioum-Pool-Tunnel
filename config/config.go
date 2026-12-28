@@ -14,8 +14,9 @@ import (
 
 // AppConfig represents the root structure of the application configuration
 type AppConfig struct {
-	ReverseHub *ReverseHub `json:"reverse_hub,omitempty"`
-	Role       string      `json:"role"` // "iran", "foreign" or "relay" (v0.14)
+	ReverseHub        *ReverseHub `json:"reverse_hub,omitempty"`
+	SharedReverseAuth bool        `json:"shared_reverse_auth,omitempty"`
+	Role              string      `json:"role"` // "iran", "foreign" or "relay" (v0.14)
 
 	// Foreign Node specific properties
 	ForeignListenPort int    `json:"foreign_listen_port,omitempty"`

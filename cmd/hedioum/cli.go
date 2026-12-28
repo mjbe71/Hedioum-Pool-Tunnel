@@ -36,6 +36,8 @@ func runSubcommand(name string, args []string) {
 		cmdReverseIran(args)
 	case "reverse-foreign":
 		cmdReverseForeign(args)
+	case "reverse-shared-auth":
+		cmdReverseSharedAuth(args)
 	case "front-proxy":
 		cmdFrontProxy(args)
 	case "pairing-token":

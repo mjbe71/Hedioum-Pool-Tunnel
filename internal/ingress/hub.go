@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"sync"
 	"time"
@@ -49,25 +50,30 @@ func StartIranHub(cfg *config.AppConfig) error {
 		}
 	}()
 
+	reverseGroups := make(map[netip.AddrPort][]config.ForeignNode)
 	for i, node := range cfg.ForeignNodes {
 		nodeCopy := node // local copy for the closure
 
 		// The dialer spreads new physical pipes across this node's endpoints with a
 		// fluctuating per-server mimic distribution (see dial.go).
 		if nodeCopy.ReverseListener != nil {
-			listener, err := bindReverse(nodeCopy, hubManager, filepath.Join(filepath.Dir(config.Path()), "tls", "reverse"))
-			if err != nil {
-				return err
-			}
-			defer listener.Close()
+			addr, _ := netip.ParseAddrPort(nodeCopy.ReverseListener.Bind)
+			reverseGroups[addr] = append(reverseGroups[addr], nodeCopy)
 			hubManager.RegisterNode(nodeCopy, nil)
-			go listener.serve()
 		} else {
 			dialer := newEndpointDialer(nodeCopy)
 			hubManager.RegisterNode(nodeCopy, dialer.dial)
 		}
 
 		go serveSocksListener(nodeCopy, listeners[i], hubManager)
+	}
+	for _, group := range reverseGroups {
+		listener, err := bindReverseGroup(group, hubManager, filepath.Join(filepath.Dir(config.Path()), "tls", "reverse"))
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		go listener.serve()
 	}
 
 	// Bring up an OS-level TUN interface for every node that opted in. TUN mirrors

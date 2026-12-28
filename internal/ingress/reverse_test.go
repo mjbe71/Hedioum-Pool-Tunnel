@@ -14,7 +14,7 @@ import (
 	"github.com/hedioum/Hedioum-Pool-Tunnel/internal/reverse"
 )
 
-func TestReverseProxyUsesAllowlistedClientAddress(t *testing.T) {
+func TestReverseSharedProxyKeepsTokensAndSourceAddressesSeparate(t *testing.T) {
 	node := config.ForeignNode{
 		Alias: "reverse",
 		ReverseListener: &config.ReverseListener{
@@ -25,7 +25,15 @@ func TestReverseProxyUsesAllowlistedClientAddress(t *testing.T) {
 	manager := pool.NewHubManager()
 	t.Cleanup(manager.Close)
 	manager.RegisterNode(node, nil)
-	listener, err := bindReverse(node, manager, t.TempDir())
+	other := config.ForeignNode{
+		Alias: "second",
+		ReverseListener: &config.ReverseListener{
+			Bind: "127.0.0.1:0", Allow: "192.0.2.33/32",
+			Token: "a different reverse test secret", ProxyProtocol: true,
+		},
+	}
+	manager.RegisterNode(other, nil)
+	listener, err := bindReverseGroup([]config.ForeignNode{node, other}, manager, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,21 +58,29 @@ func TestReverseProxyUsesAllowlistedClientAddress(t *testing.T) {
 		t.Fatalf("unexpected result for a disallowed client: %v", err)
 	}
 
-	allowed := dial("192.0.2.31")
-	client := &mimic.TLSClient{Token: node.ReverseListener.Token, ServerName: "localhost"}
-	secure, err := client.Dial(allowed)
-	if err != nil {
-		t.Fatal(err)
+	authenticate := func(source, token string) *yamux.Session {
+		t.Helper()
+		client := &mimic.TLSClient{Token: token, ServerName: "localhost"}
+		secure, err := client.Dial(dial(source))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := yamux.DefaultConfig()
+		cfg.EnableKeepAlive = false
+		session, err := yamux.Server(secure, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.AfterFunc(5*time.Second, func() { session.Close() })
+		t.Cleanup(func() { deadline.Stop(); session.Close() })
+		return session
 	}
-	cfg := yamux.DefaultConfig()
-	cfg.EnableKeepAlive = false
-	session, err := yamux.Server(secure, cfg)
-	if err != nil {
-		t.Fatal(err)
+	wrongSource := authenticate("192.0.2.31", other.ReverseListener.Token)
+	if stream, err := wrongSource.AcceptStream(); err == nil {
+		stream.Close()
+		t.Fatal("the first node's source address gained access to the other node's pool")
 	}
-	t.Cleanup(func() { session.Close() })
-	deadline := time.AfterFunc(5*time.Second, func() { session.Close() })
-	defer deadline.Stop()
+	session := authenticate("192.0.2.33", other.ReverseListener.Token)
 	control, err := session.AcceptStream()
 	if err != nil {
 		t.Fatal(err)
@@ -72,6 +88,9 @@ func TestReverseProxyUsesAllowlistedClientAddress(t *testing.T) {
 	var marker [1]byte
 	if _, err := io.ReadFull(control, marker[:]); err != nil || marker[0] != reverse.Admitted {
 		t.Fatalf("allowlisted client did not get an admitted pipe: %v %v", marker, err)
+	}
+	if manager.GetStats(node.Alias).ActiveConns != 0 || manager.GetStats(other.Alias).ActiveConns != 1 {
+		t.Fatal("the authenticated pipe did not land in the matching node's pool")
 	}
 }
 
@@ -86,7 +105,7 @@ func TestReverseListenerAdmissionAndStreams(t *testing.T) {
 	manager := pool.NewHubManager()
 	t.Cleanup(manager.Close)
 	manager.RegisterNode(node, nil)
-	listener, err := bindReverse(node, manager, t.TempDir())
+	listener, err := bindReverseGroup([]config.ForeignNode{node}, manager, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
