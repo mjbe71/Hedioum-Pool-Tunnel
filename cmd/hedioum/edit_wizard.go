@@ -23,42 +23,36 @@ func splitCSV(s string) []string {
 	return out
 }
 
-func promptIntDefault(msg string, def int) int {
-	var s string
-	survey.AskOne(&survey.Input{Message: msg, Default: strconv.Itoa(def)}, &s)
-	if v, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+type editPrompts struct{ err error }
+
+func (p *editPrompts) ask(prompt survey.Prompt, value any, opts ...survey.AskOpt) {
+	if p.err == nil {
+		p.err = survey.AskOne(prompt, value, opts...)
+	}
+}
+
+func (p *editPrompts) number(msg string, def int, opts ...survey.AskOpt) int {
+	if v, err := strconv.Atoi(p.text(msg, strconv.Itoa(def), opts...)); err == nil {
 		return v
 	}
 	return def
 }
 
-// promptPortDefault is promptIntDefault for a port: it re-asks until the value is
-// within 1..65535 (blank keeps the default).
-func promptPortDefault(msg string, def int) int {
-	s := strconv.Itoa(def)
-	survey.AskOne(&survey.Input{Message: msg, Default: s}, &s, survey.WithValidator(validatePortInput))
-	return clampPort(s, def)
-}
-
-func promptStrDefault(msg, def string) string {
+func (p *editPrompts) text(msg, def string, opts ...survey.AskOpt) string {
 	v := def
-	survey.AskOne(&survey.Input{Message: msg, Default: def}, &v)
+	p.ask(&survey.Input{Message: msg, Default: def}, &v, opts...)
 	return strings.TrimSpace(v)
 }
 
-func selectDefault(msg string, opts []string, def string) string {
-	var v string
-	survey.AskOne(&survey.Select{Message: msg, Options: opts, Default: def}, &v)
-	if v == "" {
-		return def
-	}
+func (p *editPrompts) choice(msg string, opts []string, def string) string {
+	v := def
+	p.ask(&survey.Select{Message: msg, Options: opts, Default: def}, &v)
 	return v
 }
 
-// promptTokenChange asks whether to rotate the auth token; keeps the current one on No.
-func promptTokenChange(current string) (string, bool) {
+func (p *editPrompts) token(current string) (string, bool) {
 	change := false
-	survey.AskOne(&survey.Confirm{Message: "Change (rotate) the auth token?", Default: false}, &change)
+	p.ask(&survey.Confirm{Message: "Change (rotate) the auth token?", Default: false}, &change)
 	if !change {
 		return current, false
 	}
@@ -71,26 +65,9 @@ func editIranNode(cfg *config.AppConfig, node config.ForeignNode) bool {
 	color.HiBlue("\n--- Edit Node %q (press Enter to keep the current value) ---\n", node.Alias)
 	ports := currentNodePorts(node)
 
-	var promptErr error
-	ask := func(prompt survey.Prompt, answer any, opts ...survey.AskOpt) {
-		if promptErr == nil {
-			promptErr = survey.AskOne(prompt, answer, opts...)
-		}
-	}
-	text := func(message, def string, opts ...survey.AskOpt) string {
-		value := def
-		ask(&survey.Input{Message: message, Default: def}, &value, opts...)
-		return strings.TrimSpace(value)
-	}
-	number := func(message string, def int, opts ...survey.AskOpt) int {
-		value, err := strconv.Atoi(text(message, strconv.Itoa(def), opts...))
-		if err != nil {
-			return def
-		}
-		return value
-	}
-	ip := text("Foreign Egress IP/host:", nodeTargetIP(node))
-	if promptErr != nil {
+	var p editPrompts
+	ip := p.text("Foreign Egress IP/host:", nodeTargetIP(node))
+	if p.err != nil {
 		return false
 	}
 	types := askMimics(splitCSV(nodeMimicTypesCSV(node)))
@@ -99,22 +76,19 @@ func editIranNode(cfg *config.AppConfig, node config.ForeignNode) bool {
 	}
 	portMap := currentNodePorts(node)
 	for _, ty := range types {
-		portMap[ty] = number(fmt.Sprintf("  %s port:", ty), ports[ty], survey.WithValidator(validatePortInput))
+		portMap[ty] = p.number(fmt.Sprintf("  %s port:", ty), ports[ty], survey.WithValidator(validatePortInput))
 	}
-	sni := text("TLS SNI (foreign domain; blank = none):", firstEndpointSNI(node))
-	socks := number("Local SOCKS5 bind port:", node.LocalSocksPort, survey.WithValidator(validatePortInput))
-	minC := number("Min warm-up connections:", node.MinConnections)
-	maxC := number("Max connections:", node.MaxConnections)
-	bw := number("Per-connection Mbps cap:", node.BandwidthLimitMbps)
-	jit := number("Bandwidth jitter Mbps:", node.BandwidthJitterMbps)
-	var rotate bool
-	ask(&survey.Confirm{Message: "Change (rotate) the auth token?"}, &rotate)
-	if promptErr != nil {
+	sni := p.text("TLS SNI (foreign domain; blank = none):", firstEndpointSNI(node))
+	socks := p.number("Local SOCKS5 bind port:", node.LocalSocksPort, survey.WithValidator(validatePortInput))
+	minC := p.number("Min warm-up connections:", node.MinConnections)
+	maxC := p.number("Max connections:", node.MaxConnections)
+	bw := p.number("Per-connection Mbps cap:", node.BandwidthLimitMbps)
+	jit := p.number("Bandwidth jitter Mbps:", node.BandwidthJitterMbps)
+	tok, rotate := p.token(node.AuthToken)
+	if p.err != nil {
 		return false
 	}
-	tok := node.AuthToken
 	if rotate {
-		tok = sysutil.GenerateSecureToken()
 		color.Yellow("[!] New token: %s — update the foreign server to match.", tok)
 	}
 
@@ -146,10 +120,14 @@ func editForeignConfig(cfg *config.AppConfig) bool {
 	color.HiBlue("\n--- Edit Foreign Configuration (press Enter to keep the current value) ---\n")
 	ports := currentForeignPorts(cfg)
 
-	types := promptMimicsWithDefault(splitCSV(mimicTypesCSV(cfg.Mimics)))
+	types := askMimics(splitCSV(mimicTypesCSV(cfg.Mimics)))
+	if types == nil {
+		return false
+	}
+	var p editPrompts
 	portMap := conventionalPorts()
 	for _, ty := range types {
-		portMap[ty] = promptIntDefault(fmt.Sprintf("  %s port:", ty), ports[ty])
+		portMap[ty] = p.number(fmt.Sprintf("  %s port:", ty), ports[ty])
 	}
 	decoyDefault := cfg.DecoyPort
 	if decoyDefault == 0 {
@@ -157,25 +135,28 @@ func editForeignConfig(cfg *config.AppConfig) bool {
 	}
 	decoyPort := decoyDefault
 	if containsStr(types, "ssh") {
-		decoyPort = promptIntDefault("Decoy sshd port:", decoyDefault)
+		decoyPort = p.number("Decoy sshd port:", decoyDefault)
 	}
-	sni := promptStrDefault("TLS SNI/CN (blank = none):", firstServerName(cfg.Mimics))
-	domain := promptStrDefault("Domain for a real certificate (blank = self-signed):", cfg.Domain)
+	sni := p.text("TLS SNI/CN (blank = none):", firstServerName(cfg.Mimics))
+	domain := p.text("Domain for a real certificate (blank = self-signed):", cfg.Domain)
 	email := cfg.ACMEEmail
 	if domain != "" {
-		email = promptStrDefault("Let's Encrypt account email (optional):", cfg.ACMEEmail)
+		email = p.text("Let's Encrypt account email (optional):", cfg.ACMEEmail)
 	}
 	styleDef := cfg.DecoyStyle
 	if styleDef == "" {
 		styleDef = "apache"
 	}
-	style := selectDefault("Decoy persona for unauthorized probes:", []string{"apache", "directadmin"}, styleDef)
+	style := p.choice("Decoy persona for unauthorized probes:", []string{"apache", "directadmin"}, styleDef)
 	modeDef := cfg.EgressIPMode
 	if modeDef == "" {
 		modeDef = "ipv4"
 	}
-	mode := selectDefault("Egress IP mode:", []string{"ipv4", "ipv6", "dual"}, modeDef)
-	tok, changed := promptTokenChange(cfg.AuthToken)
+	mode := p.choice("Egress IP mode:", []string{"ipv4", "ipv6", "dual"}, modeDef)
+	tok, changed := p.token(cfg.AuthToken)
+	if p.err != nil {
+		return false
+	}
 	if changed {
 		color.Yellow("[!] New token: %s — update every Iran hub node that dials this server.", tok)
 	}

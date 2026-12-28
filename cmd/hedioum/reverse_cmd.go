@@ -77,7 +77,10 @@ func cmdReverseIran(args []string) {
 		if err := (&config.AppConfig{Role: "foreign", ReverseHub: &reverse}).ValidateReverse(); err != nil {
 			fail("%v", err)
 		}
-		node.ReverseListener = &config.ReverseListener{Bind: *bind, Allow: *allow, Token: token, ProxyProtocol: *proxyProtocol}
+		node.ReverseListener = &config.ReverseListener{
+			Bind: *bind, Allow: *allow, Token: token, ProxyProtocol: *proxyProtocol,
+			Advertise: *advertise, Pipes: *pipes, MaxPipes: *maxPipes,
+		}
 		if err := config.SaveConfig(cfg); err != nil {
 			fail("%v", err)
 		}

@@ -18,6 +18,9 @@ type ReverseListener struct {
 	Allow         string `json:"allow"`
 	Token         string `json:"token"`
 	ProxyProtocol bool   `json:"proxy_protocol,omitempty"`
+	Advertise     string `json:"advertise,omitempty"`
+	Pipes         int    `json:"pipes,omitempty"`
+	MaxPipes      int    `json:"max_pipes,omitempty"`
 }
 
 type ReverseHub struct {

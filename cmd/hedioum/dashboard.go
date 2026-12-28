@@ -44,6 +44,7 @@ func runInteractiveDashboard(cfg *config.AppConfig) {
 				"8. Test Connection (full egress: exit IP, sites, DNS, TUN)",
 				"9. Check This Server's IP Reputation",
 				"10. Restart the Service (reset all pools)",
+				"11. Advanced Settings (hub side)",
 			)
 		} else {
 			options = append(options,
@@ -142,8 +143,12 @@ func runInteractiveDashboard(cfg *config.AppConfig) {
 			}
 
 		case strings.Contains(action, "Edit Existing Egress Node"):
-			if node, ok := pickNode(cfg, "Select node to edit:"); ok && editIranNode(cfg, node) {
-				saveAndRestart(cfg)
+			if node, ok := pickNode(cfg, "Select node to edit:"); ok {
+				if node.ReverseListener != nil {
+					editReverseListenerMenu(cfg, node)
+				} else if editIranNode(cfg, node) {
+					saveAndRestart(cfg)
+				}
 			}
 
 		case strings.Contains(action, "Edit Foreign Configuration"):
@@ -183,6 +188,8 @@ func runInteractiveDashboard(cfg *config.AppConfig) {
 
 		case strings.Contains(action, "Advanced Settings (front proxy"):
 			runForeignAdvancedMenu(cfg)
+		case strings.Contains(action, "Advanced Settings (hub side)"):
+			runHubReverseMenu(cfg)
 
 		case strings.Contains(action, "Restart the Service"):
 			color.HiBlue("\n[*] Restarting hedioum.service (re-warms every pool)...")
@@ -248,12 +255,16 @@ func pickNode(cfg *config.AppConfig, prompt string) (config.ForeignNode, bool) {
 	}
 	var aliases []string
 	for _, n := range cfg.ForeignNodes {
-		aliases = append(aliases, n.Alias)
+		mode := "forward"
+		if n.ReverseListener != nil {
+			mode = "reverse"
+		}
+		aliases = append(aliases, fmt.Sprintf("%s [%s]", n.Alias, mode))
 	}
 	var selected string
 	survey.AskOne(&survey.Select{Message: prompt, Options: aliases}, &selected)
-	for _, n := range cfg.ForeignNodes {
-		if n.Alias == selected {
+	for i, n := range cfg.ForeignNodes {
+		if aliases[i] == selected {
 			return n, true
 		}
 	}

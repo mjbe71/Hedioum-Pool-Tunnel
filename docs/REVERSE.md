@@ -1,4 +1,4 @@
-# Single-hub reverse tunnel
+# Reverse tunnel
 
 Reverse mode lets the foreign daemon establish the physical connections to the
 Iran hub. The hub still opens the logical streams and exposes the node's SOCKS,
@@ -73,3 +73,9 @@ and should fit the hub's TCP maximum plus those two pipes. The foreign expands
 under sustained stream load. After an idle period it lowers its target and
 lets existing pipes retire naturally. The change never closes a live pipe to
 reach the lower target.
+
+The terminal dashboard has a **Reverse tunnel** entry under **Advanced settings**
+on both roles. On the hub, the node picker marks reverse nodes and editing a
+reverse node opens its reverse listener settings. On the foreign, import the
+pairing JSON through the masked prompt and select the hub by name. Restart the
+daemon from the dashboard after saving.
