@@ -97,6 +97,25 @@ function eventually() {
 eventually 172.30.84.11:19001
 eventually 172.30.84.11:19002
 eventually 172.30.84.12:19001
+
+admitted() {
+    docker logs hub-a 2>&1 | grep -c 'reverse pipe admitted node=foreign-a'
+}
+before=$(admitted)
+docker exec hub-a /hedioum speedtest --node foreign-a --seconds 3 --dir down &
+speed_pid=$!
+sleep 1
+docker exec hub-a /hedioum reverse-retire --node foreign-a
+wait "$speed_pid"
+for _ in {1..20}; do
+    [[ $(admitted) -gt "$before" ]] && break
+    sleep 1
+done
+[[ $(admitted) -gt "$before" ]]
+echo "PASS reverse speedtest survived graceful retirement and the replacement was admitted"
+docker exec hub-a /hedioum speedtest --node foreign-a --seconds 2 --dir up
+eventually 172.30.84.11:19001
+
 docker stop foreign-a >/dev/null
 if query 172.30.84.11:19001 || query 172.30.84.12:19001; then
     echo "The stopped foreign still carried traffic" >&2

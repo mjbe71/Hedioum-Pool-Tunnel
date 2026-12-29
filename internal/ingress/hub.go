@@ -75,6 +75,14 @@ func StartIranHub(cfg *config.AppConfig) error {
 		defer listener.Close()
 		go listener.serve()
 	}
+	if len(reverseGroups) > 0 {
+		control, err := listenReverseControl(reverseControlPath(), hubManager)
+		if err != nil {
+			slog.Warn("reverse control socket unavailable", "err", err)
+		} else {
+			defer control.Close()
+		}
+	}
 
 	// Bring up an OS-level TUN interface for every node that opted in. TUN mirrors
 	// the per-node SOCKS port: each enabled node gets its own interface + /24 and
