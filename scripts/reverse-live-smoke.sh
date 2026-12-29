@@ -4,6 +4,11 @@ test -n "${GITHUB_RUN_ID:-}"
 work=$(mktemp -d)
 binary="$work/hedioum"
 CGO_ENABLED=0 go build -o "$binary" ./cmd/hedioum
+foreign_binary="$work/hedioum-b19"
+curl -fsSL --retry 2 -o "$foreign_binary" \
+    https://raw.githubusercontent.com/mjbe71/Hedioum-Pool-Tunnel/dist/hedioum-tunnel-b19
+printf '%s  %s\n' 54e292dd1face64a067621ba84faee92946a26359f9e9f45935d516f81f33231 "$foreign_binary" | sha256sum -c -
+chmod 755 "$foreign_binary"
 network=reverse-ci
 cleanup() {
     status=$?
@@ -67,8 +72,10 @@ NGINX
 docker network create --subnet 172.30.84.0/24 "$network"
 start() {
     local name=$1 ip=$2
+    local executable=$binary
+    if [[ $name == foreign-* ]]; then executable=$foreign_binary; fi
     docker run -d --name "$name" --network "$network" --ip "$ip" \
-        -v "$binary:/hedioum:ro" -v "$work/$name:/etc/hedioum" \
+        -v "$executable:/hedioum:ro" -v "$work/$name:/etc/hedioum" \
         debian:12-slim /hedioum --foreground >/dev/null
 }
 start hub-a 172.30.84.11
